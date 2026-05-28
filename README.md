@@ -9,7 +9,22 @@ sourced — so `cd` works natively, with no shell-integration shim.
 curl -fsSL https://raw.githubusercontent.com/ronaldoflima/git-wt/main/install.sh | bash
 ```
 
-Open a new terminal (or `source ~/.zshrc` / `source ~/.bashrc`).
+The installer clones the repo into `~/.local/share/git-wt`, wires up your shell
+rc (`~/.zshrc` or `~/.bashrc`), and runs an **optional interactive setup** that
+offers to:
+
+- Pick a preferred IDE from the ones it detects in `$PATH` (saved as `ide` config).
+- Override the default `copy_globs` (files copied into new worktrees).
+
+Skip the setup with:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/ronaldoflima/git-wt/main/install.sh | bash -s -- --no-setup
+# or
+GIT_WT_NO_SETUP=1 curl -fsSL https://raw.githubusercontent.com/ronaldoflima/git-wt/main/install.sh | bash
+```
+
+Then open a new terminal (or `source ~/.zshrc` / `source ~/.bashrc`).
 
 ## Use
 
