@@ -7,6 +7,11 @@
 #
 # Flags / env vars:
 #   --no-setup           Skip the interactive IDE / copy_globs prompts.
+#   --uninstall          Remove the source line from your rc, the install
+#                        directory, and the config dir (with confirmation).
+#   --keep-install       With --uninstall: keep ~/.local/share/git-wt.
+#   --keep-config        With --uninstall: keep ~/.config/wt.
+#   --yes                With --uninstall: skip all confirmation prompts.
 #   GIT_WT_NO_SETUP=1    Same as --no-setup.
 #   GIT_WT_HOME=...      Where to install (default: ~/.local/share/git-wt).
 #   GIT_WT_REPO=...      Alternative repo URL.
@@ -15,8 +20,14 @@ set -e
 
 REPO_URL="${GIT_WT_REPO:-https://github.com/ronaldoflima/git-wt.git}"
 INSTALL_DIR="${GIT_WT_HOME:-$HOME/.local/share/git-wt}"
-CONFIG_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/wt/config"
+CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/wt"
+CONFIG_FILE="$CONFIG_DIR/config"
 NO_SETUP="${GIT_WT_NO_SETUP:-0}"
+UNINSTALL=0
+KEEP_INSTALL=0
+KEEP_CONFIG=0
+ASSUME_YES=0
+RC_MARKER="# git-wt — https://github.com/ronaldoflima/git-wt"
 
 IDE_CANDIDATES="code cursor code-insiders windsurf zed subl phpstorm idea webstorm pycharm goland clion rubymine nvim vim"
 DEFAULT_COPY_GLOBS=".env .env.local .env.testing"
@@ -28,9 +39,13 @@ err()  { printf 'error: %s\n' "$1" >&2; exit 1; }
 parse_args() {
     while [ $# -gt 0 ]; do
         case "$1" in
-            --no-setup) NO_SETUP=1 ;;
+            --no-setup)      NO_SETUP=1 ;;
+            --uninstall)     UNINSTALL=1 ;;
+            --keep-install)  KEEP_INSTALL=1 ;;
+            --keep-config)   KEEP_CONFIG=1 ;;
+            --yes|-y)        ASSUME_YES=1 ;;
             -h|--help)
-                sed -n '2,12p' "$0" 2>/dev/null || true
+                sed -n '2,18p' "$0" 2>/dev/null || true
                 exit 0
                 ;;
             *) warn "Unknown argument: $1" ;;
@@ -198,8 +213,95 @@ interactive_setup() {
     fi
 }
 
+confirm() {
+    local prompt="$1" default="${2:-N}" answer=""
+    if [ "$ASSUME_YES" = "1" ]; then
+        return 0
+    fi
+    if ! can_read_tty; then
+        warn "Non-interactive — refusing '$prompt'. Pass --yes to override."
+        return 1
+    fi
+    case "$default" in
+        Y|y) printf '%s [Y/n]: ' "$prompt" ;;
+        *)   printf '%s [y/N]: ' "$prompt" ;;
+    esac
+    read_tty answer || answer=""
+    [ -z "$answer" ] && answer="$default"
+    case "$answer" in
+        y|Y|yes|YES|Yes) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+remove_source_line() {
+    local rc="$1"
+    [ -f "$rc" ] || { log "$rc not found — nothing to remove"; return 0; }
+    if ! grep -Fq "$RC_MARKER" "$rc" 2>/dev/null; then
+        log "No git-wt source line found in $rc"
+        return 0
+    fi
+    local tmp
+    tmp="$(mktemp)"
+    awk -v marker="$RC_MARKER" '
+        $0 == marker { skip = 2; next }
+        skip > 0 { skip--; next }
+        { print }
+    ' "$rc" > "$tmp"
+    mv "$tmp" "$rc"
+    log "Removed git-wt source line from $rc"
+}
+
+uninstall_main() {
+    log "Uninstalling git-wt"
+
+    local rc
+    rc="$(detect_rc)"
+    if [ -n "$rc" ]; then
+        remove_source_line "$rc"
+    else
+        warn "Could not detect shell rc — skip rc cleanup"
+    fi
+
+    if [ "$KEEP_INSTALL" = "0" ] && [ -d "$INSTALL_DIR" ]; then
+        if confirm "Remove install directory $INSTALL_DIR?"; then
+            rm -rf "$INSTALL_DIR"
+            log "Removed $INSTALL_DIR"
+        else
+            log "Kept $INSTALL_DIR"
+        fi
+    elif [ "$KEEP_INSTALL" = "1" ]; then
+        log "Kept $INSTALL_DIR (--keep-install)"
+    fi
+
+    if [ "$KEEP_CONFIG" = "0" ] && [ -d "$CONFIG_DIR" ]; then
+        if confirm "Remove config directory $CONFIG_DIR?"; then
+            rm -rf "$CONFIG_DIR"
+            log "Removed $CONFIG_DIR"
+        else
+            log "Kept $CONFIG_DIR"
+        fi
+    elif [ "$KEEP_CONFIG" = "1" ]; then
+        log "Kept $CONFIG_DIR (--keep-config)"
+    fi
+
+    echo
+    log "Done."
+    if [ -n "$rc" ]; then
+        echo
+        echo "Open a new terminal, or run:"
+        echo "    source \"$rc\""
+    fi
+}
+
 main() {
     parse_args "$@"
+
+    if [ "$UNINSTALL" = "1" ]; then
+        uninstall_main
+        exit 0
+    fi
+
     require_git
     ensure_install
 

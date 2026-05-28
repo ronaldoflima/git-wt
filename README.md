@@ -105,12 +105,29 @@ git -C ~/.local/share/git-wt pull
 
 ## Uninstall
 
-```sh
-# remove the source line from ~/.zshrc or ~/.bashrc:
-sed -i.bak '/git-wt\/wt/d' ~/.zshrc
+The installer doubles as uninstaller via `--uninstall`. It removes the source
+line it added to your rc, and prompts before deleting the install and config
+directories.
 
-rm -rf ~/.local/share/git-wt
-rm -rf ~/.config/wt
+```sh
+# from the cloned repo:
+~/.local/share/git-wt/install.sh --uninstall
+
+# or via curl|bash:
+curl -fsSL https://raw.githubusercontent.com/ronaldoflima/git-wt/main/install.sh | bash -s -- --uninstall
+```
+
+Flags:
+
+- `--yes` — skip all confirmation prompts (non-interactive).
+- `--keep-install` — preserve `~/.local/share/git-wt`.
+- `--keep-config` — preserve `~/.config/wt`.
+
+Manual fallback (equivalent):
+
+```sh
+sed -i.bak '/git-wt\/wt/d' ~/.zshrc        # or ~/.bashrc
+rm -rf ~/.local/share/git-wt ~/.config/wt
 ```
 
 ## License
