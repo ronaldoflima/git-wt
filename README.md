@@ -1,0 +1,103 @@
+# git-wt
+
+A minimal `git worktree` helper. Single-file shell function (bash 3.2+ / zsh 5+),
+sourced — so `cd` works natively, with no shell-integration shim.
+
+## Install
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/ronaldoflima/git-wt/main/install.sh | bash
+```
+
+Open a new terminal (or `source ~/.zshrc` / `source ~/.bashrc`).
+
+## Use
+
+```sh
+wt                              # picker → open in configured IDE (fallback cd)
+wt <target>                     # shortcut for `wt open <target>`
+wt open <target>                # open worktree in IDE (fallback cd)
+wt cd <target>                  # cd in terminal (ignores IDE)
+
+wt list                         # git worktree list
+wt add <branch>                 # create worktree at ../<repo>+<branch>
+wt add <branch> <path>          # custom path
+wt add --no-copy <branch>       # skip .env* copying
+wt run <target> <cmd...>        # run command inside worktree without cd
+wt rm <target>                  # git worktree remove
+wt rm --merged                  # remove worktrees with merged PRs (requires gh)
+wt prune                        # git worktree prune
+
+wt help                         # full help
+```
+
+`<target>` is a case-insensitive substring matched against the branch name
+or the worktree directory basename. Multiple matches open a picker (`fzf`
+if available, otherwise a numbered prompt).
+
+## Configure
+
+Config lives in `~/.config/wt/config` (or `$XDG_CONFIG_HOME/wt/config`).
+
+```sh
+wt config ide                   # pick an IDE detected in PATH
+wt config ide cursor            # set directly
+wt config ide --show            # show current
+wt config ide --unset           # remove
+
+wt config copy_globs            # show globs copied on `wt add` (default: .env .env.local .env.testing)
+wt config copy_globs ".env .env.local Makefile"
+wt config copy_globs --unset
+```
+
+Detected IDE candidates: `code`, `cursor`, `code-insiders`, `windsurf`, `zed`,
+`subl`, `phpstorm`, `idea`, `webstorm`, `pycharm`, `goland`, `clion`, `rubymine`,
+`nvim`, `vim`. Only those present in `$PATH` are offered.
+
+## Optional dependencies
+
+- **fzf** — nicer picker when targets are ambiguous or no args passed.
+- **gh** — required for `wt rm --merged` (queries merged PRs via GitHub API).
+
+Without them, `wt` falls back to a numbered prompt / disables the `--merged` flag.
+
+## Why this and not [`git-gtr`](https://github.com/coderabbitai/git-worktree-runner)?
+
+`git-gtr` is more feature-complete (file copy patterns, hooks, AI tool launchers,
+Homebrew formula, multi-platform). Use it if you want batteries included.
+
+This project optimizes for a different trade-off:
+
+- **Single file**, ~580 lines, auditable in one sitting.
+- **Sourced** — `cd` works without shell integration plugins.
+- **Zero non-`git` runtime dependencies** (fzf and gh are optional enhancers).
+
+If those constraints don't matter to you, `git-gtr` is probably the better tool.
+
+## Manual install
+
+```sh
+git clone https://github.com/ronaldoflima/git-wt.git ~/.local/share/git-wt
+echo '. "$HOME/.local/share/git-wt/wt"' >> ~/.zshrc   # or ~/.bashrc
+source ~/.zshrc
+```
+
+## Update
+
+```sh
+git -C ~/.local/share/git-wt pull
+```
+
+## Uninstall
+
+```sh
+# remove the source line from ~/.zshrc or ~/.bashrc:
+sed -i.bak '/git-wt\/wt/d' ~/.zshrc
+
+rm -rf ~/.local/share/git-wt
+rm -rf ~/.config/wt
+```
+
+## License
+
+[MIT](LICENSE)
