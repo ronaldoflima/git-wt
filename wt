@@ -33,10 +33,13 @@ Navegação:
 Worktrees:
   wt list, ls              git worktree list
   wt add [--no-copy] <branch> [path]
-                           cria worktree (default: ../<repo>+<branch>);
-                           copia arquivos não-versionados (ver copy_globs)
+                           cria worktree (default: ../<repo>+<branch>); cria o
+                           branch se não existir; copia não-versionados (copy_globs)
   wt run <target> <cmd...> executa comando na worktree sem mudar pwd
-  wt rm, remove <target>   git worktree remove
+  wt rm, remove [--force] <target>
+                           git worktree remove; bloqueia se a worktree tiver
+                           mudanças não-commitadas ou commits não enviados ao
+                           remoto (--force ou -f ignora a checagem)
   wt rm --merged           remove worktrees com PR merged (requer `gh`)
   wt prune                 git worktree prune
 
@@ -284,7 +287,15 @@ _wt_add() {
         repo_name="${repo_name%%+*}"
         safe_branch=$(printf '%s' "$branch" | tr '/' '-')
         wt_path="${parent}/${repo_name}+${safe_branch}"
-        git worktree add "$wt_path" "$branch" || return 1
+        if git show-ref --verify --quiet "refs/heads/$branch" \
+            || git show-ref --verify --quiet "refs/remotes/origin/$branch"; then
+            # branch existe local, ou pode ser rastreado de origin → checkout/dwim
+            git worktree add "$wt_path" "$branch" || return 1
+        else
+            # branch não existe → cria novo a partir do HEAD atual
+            echo "wt: branch '$branch' não existe; criando novo" >&2
+            git worktree add -b "$branch" "$wt_path" || return 1
+        fi
         if [ "$no_copy" -eq 0 ]; then
             _wt_copy_files "$source_path" "$wt_path"
         fi
@@ -324,11 +335,59 @@ _wt_cd_target() {
     cd "$wt_path"
 }
 
+# Imprime, uma por linha, as razões que tornam uma worktree insegura de remover
+# (trabalho que se perderia). Sem saída = seguro. Roda git contra o path da
+# worktree (não o cwd), então funciona de qualquer lugar.
+_wt_remove_blockers() {
+    local wt_path="$1" branch upstream ahead
+    if [ -n "$(git -C "$wt_path" status --porcelain 2>/dev/null)" ]; then
+        printf '  - arquivos modificados ou não-rastreados (dirty)\n'
+    fi
+    branch=$(git -C "$wt_path" symbolic-ref --short -q HEAD 2>/dev/null)
+    if [ -z "$branch" ]; then
+        printf '  - HEAD destacado (detached): commits podem não estar em nenhum branch\n'
+    else
+        upstream=$(git -C "$wt_path" rev-parse --abbrev-ref --symbolic-full-name '@{upstream}' 2>/dev/null)
+        if [ -z "$upstream" ]; then
+            printf "  - branch '%s' sem upstream (nunca foi enviado ao remoto)\n" "$branch"
+        else
+            ahead=$(git -C "$wt_path" rev-list --count "${upstream}..HEAD" 2>/dev/null)
+            if [ -n "$ahead" ] && [ "$ahead" != "0" ]; then
+                printf '  - %s commit(s) à frente de %s (não enviados)\n' "$ahead" "$upstream"
+            fi
+        fi
+    fi
+}
+
 _wt_rm_target() {
+    local force=0 target=""
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --force|-f) force=1 ;;
+            *)          [ -n "$target" ] || target="$1" ;;
+        esac
+        shift
+    done
+    if [ -z "$target" ]; then
+        echo "Uso: wt rm [--force] <target>" >&2
+        return 1
+    fi
     local entry wt_path
-    entry=$(_wt_resolve "$1") || return 1
+    entry=$(_wt_resolve "$target") || return 1
     wt_path=$(printf '%s' "$entry" | head -n1 | cut -f2)
     [ -n "$wt_path" ] || return 1
+    if [ "$force" -eq 1 ]; then
+        git worktree remove --force "$wt_path"
+        return $?
+    fi
+    local blockers
+    blockers=$(_wt_remove_blockers "$wt_path")
+    if [ -n "$blockers" ]; then
+        echo "wt: '$wt_path' não é seguro de remover:" >&2
+        printf '%s\n' "$blockers" >&2
+        echo "  use 'wt rm --force <target>' para remover mesmo assim" >&2
+        return 1
+    fi
     git worktree remove "$wt_path"
 }
 
@@ -382,6 +441,12 @@ EOF
 
     printf '%s' "$merged" | while IFS=$'\t' read -r b p; do
         [ -n "$p" ] || continue
+        blockers=$(_wt_remove_blockers "$p")
+        if [ -n "$blockers" ]; then
+            echo "pulado: $b ($p)" >&2
+            printf '%s\n' "$blockers" >&2
+            continue
+        fi
         if git worktree remove "$p"; then
             echo "removido: $b" >&2
         fi
@@ -526,14 +591,14 @@ wt() {
             shift
             case "$1" in
                 "")
-                    echo "Uso: wt rm <target>  |  wt rm --merged" >&2
+                    echo "Uso: wt rm [--force] <target>  |  wt rm --merged" >&2
                     return 1
                     ;;
                 --merged)
                     _wt_rm_merged
                     ;;
                 *)
-                    _wt_rm_target "$1"
+                    _wt_rm_target "$@"
                     ;;
             esac
             ;;
@@ -592,14 +657,16 @@ if [ -n "${ZSH_VERSION:-}" ]; then
         case "${words[2]}" in
             cd|open|rm|remove|run)
                 _wt_collect_wt_names
-                if (( CURRENT == 3 )); then
-                    if [ "${words[2]}" = "rm" ] || [ "${words[2]}" = "remove" ]; then
+                if [ "${words[2]}" = "rm" ] || [ "${words[2]}" = "remove" ]; then
+                    if (( CURRENT == 3 )); then
                         _alternative \
                             'worktrees:worktree:(($wt_names))' \
-                            'flags:flag:(--merged)'
-                    else
+                            'flags:flag:(--force --merged)'
+                    elif (( CURRENT == 4 )) && [ "${words[3]}" = "--force" ]; then
                         (( ${#wt_names[@]} )) && _describe -t worktrees 'worktree' wt_names
                     fi
+                elif (( CURRENT == 3 )); then
+                    (( ${#wt_names[@]} )) && _describe -t worktrees 'worktree' wt_names
                 fi
                 ;;
             add)

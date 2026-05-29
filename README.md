@@ -35,11 +35,12 @@ wt open <target>                # open worktree in IDE (fallback cd)
 wt cd <target>                  # cd in terminal (ignores IDE)
 
 wt list                         # git worktree list
-wt add <branch>                 # create worktree at ../<repo>+<branch>
+wt add <branch>                 # create worktree at ../<repo>+<branch> (creates the branch if missing)
 wt add <branch> <path>          # custom path
 wt add --no-copy <branch>       # skip .env* copying
 wt run <target> <cmd...>        # run command inside worktree without cd
-wt rm <target>                  # git worktree remove
+wt rm <target>                  # git worktree remove (blocked if unsafe — see Safe removal)
+wt rm --force <target>          # bypass the guardrail (also passes --force to git)
 wt rm --merged                  # remove worktrees with merged PRs (requires gh)
 wt prune                        # git worktree prune
 
@@ -49,6 +50,28 @@ wt help                         # full help
 `<target>` is a case-insensitive substring matched against the branch name
 or the worktree directory basename. Multiple matches open a picker (`fzf`
 if available, otherwise a numbered prompt).
+
+## Safe removal
+
+`wt rm` won't delete a worktree that still holds work you haven't backed up.
+Before removing, it inspects the worktree and **blocks** (exit 1, nothing
+deleted) if any of these hold:
+
+- **Dirty** — modified or untracked files (`git status --porcelain` is non-empty).
+- **Detached HEAD** — commits may not be reachable from any branch.
+- **No upstream** — the branch was never pushed.
+- **Ahead of upstream** — local commits not yet pushed.
+
+It prints the reasons and the exact command to override. `--force` (or `-f`)
+skips every check and passes `--force` through to `git worktree remove`, so it
+also discards dirty/untracked files — use it only when you mean to.
+
+`wt rm --merged` runs the same check per worktree: unsafe ones are reported as
+`pulado: <branch>` and skipped, without aborting the rest of the batch.
+
+> Note: plain `git worktree remove` already refuses dirty/untracked worktrees
+> without `--force`. The guardrail adds the unpushed-commits / no-upstream checks
+> and reports every reason at once.
 
 ## Configure
 
