@@ -41,6 +41,9 @@ Worktrees:
                            mudanças não-commitadas ou commits não enviados ao
                            remoto (--force ou -f ignora a checagem)
   wt rm --merged           remove worktrees com PR merged (requer `gh`)
+  wt rm --empty            remove worktrees contidas no branch-base (0 commits
+                           além dele); descarta lixo de setup e revisa untracked
+                           que parece trabalho (100% local, não requer `gh`)
   wt prune                 git worktree prune
 
 Configuração:
@@ -359,6 +362,110 @@ _wt_remove_blockers() {
     fi
 }
 
+# Resolve o branch-base do repo (default remoto) → ecoa "origin/<branch>".
+# Tenta origin/HEAD, depois origin/main, depois origin/master.
+_wt_base_ref() {
+    local ref
+    ref=$(git symbolic-ref -q refs/remotes/origin/HEAD 2>/dev/null)
+    if [ -n "$ref" ]; then
+        printf '%s' "${ref#refs/remotes/}"
+        return 0
+    fi
+    if git show-ref --verify --quiet refs/remotes/origin/main; then
+        printf 'origin/main'; return 0
+    fi
+    if git show-ref --verify --quiet refs/remotes/origin/master; then
+        printf 'origin/master'; return 0
+    fi
+    return 1
+}
+
+# Branch long-lived que nunca deve ser removido em massa?
+# $1 = branch, $2 = nome curto do branch-base (ex.: main)
+_wt_is_protected_branch() {
+    case "$1" in
+        "(detached)"|main|master|develop|staging|support/main) return 0 ;;
+    esac
+    if [ -n "$2" ] && [ "$1" = "$2" ]; then
+        return 0
+    fi
+    return 1
+}
+
+# Um path untracked é "lixo de setup" (descartável sem perda)?
+# $1 = path (como vem do porcelain), $2 = copy_globs
+_wt_is_junk_path() {
+    local p="$1" globs="$2" g base
+    base="${p##*/}"
+    case "$p" in
+        docker-compose.worktree.yml|docker-compose.worktree.yml/*) return 0 ;;
+        node_modules|node_modules/*) return 0 ;;
+        storage|storage/*)           return 0 ;;
+        vendor|vendor/*)             return 0 ;;
+    esac
+    while IFS= read -r g; do
+        [ -n "$g" ] || continue
+        case "$base" in $g) return 0 ;; esac
+        case "$p"    in $g) return 0 ;; esac
+    done <<EOF
+$(printf '%s' "$globs" | tr ' ' '\n')
+EOF
+    return 1
+}
+
+# Classifica o estado de arquivos de uma worktree (roda contra o path, não o cwd).
+# Ecoa uma linha:
+#   clean              → nada pendente
+#   junk               → só untracked de setup (descartável)
+#   tracked            → mudanças em arquivos versionados (trabalho real)
+#   work<TAB>f1 f2 ... → untracked que parece trabalho (lista os arquivos)
+_wt_classify_worktree() {
+    local wt_path="$1" globs st tracked line p work=""
+    globs=$(_wt_load_config copy_globs)
+    [ -n "$globs" ] || globs="$_wt_default_copy_globs"
+    st=$(git -C "$wt_path" status --porcelain 2>/dev/null)
+    if [ -z "$st" ]; then
+        printf 'clean\n'; return 0
+    fi
+    tracked=$(printf '%s\n' "$st" | grep -v '^?? ' | grep -v '^[[:space:]]*$')
+    if [ -n "$tracked" ]; then
+        printf 'tracked\n'; return 0
+    fi
+    while IFS= read -r line; do
+        [ -n "$line" ] || continue
+        p="${line#?? }"
+        if ! _wt_is_junk_path "$p" "$globs"; then
+            work="${work}${p} "
+        fi
+    done <<EOF
+$(printf '%s\n' "$st" | grep '^?? ')
+EOF
+    if [ -z "$work" ]; then
+        printf 'junk\n'
+    else
+        printf 'work\t%s\n' "${work% }"
+    fi
+}
+
+# Remove uma worktree forçando; fallback rm -rf + prune se "Directory not empty".
+_wt_force_remove() {
+    local wt_path="$1" out rc
+    out=$(git worktree remove --force "$wt_path" 2>&1)
+    rc=$?
+    if [ "$rc" -eq 0 ]; then
+        return 0
+    fi
+    case "$out" in
+        *"not empty"*|*"Directory not empty"*)
+            if rm -rf "$wt_path" && git worktree prune; then
+                return 0
+            fi
+            ;;
+    esac
+    [ -n "$out" ] && printf '%s\n' "$out" >&2
+    return 1
+}
+
 _wt_rm_target() {
     local force=0 target=""
     while [ "$#" -gt 0 ]; do
@@ -441,14 +548,135 @@ EOF
 
     printf '%s' "$merged" | while IFS=$'\t' read -r b p; do
         [ -n "$p" ] || continue
-        blockers=$(_wt_remove_blockers "$p")
-        if [ -n "$blockers" ]; then
-            echo "pulado: $b ($p)" >&2
-            printf '%s\n' "$blockers" >&2
+        kind=$(_wt_classify_worktree "$p")
+        kind="${kind%%$'\t'*}"
+        case "$kind" in
+            tracked)
+                echo "pulado: $b ($p) — mudanças não-commitadas (versionadas)" >&2
+                continue ;;
+            work)
+                echo "pulado: $b ($p) — untracked que parece trabalho" >&2
+                continue ;;
+        esac
+        if _wt_force_remove "$p"; then
+            echo "removido: $b" >&2
+        fi
+    done
+}
+
+# Remove worktrees "sem conteúdo de verdade": branch contido no branch-base
+# (0 commits além dele) e sem trabalho não-commitado. Untracked de setup é
+# descartado; untracked que parece trabalho vai para REVISAR. 100% local (sem gh).
+_wt_rm_empty() {
+    _wt_require_repo || return 1
+
+    local base base_short
+    base=$(_wt_base_ref) || {
+        echo "wt: não foi possível detectar o branch-base (origin/HEAD, origin/main ou origin/master)" >&2
+        return 1
+    }
+    base_short="${base#origin/}"
+
+    local entries
+    entries=$(_wt_entries) || return 1
+    if [ -z "$entries" ]; then
+        echo "wt: nenhuma worktree encontrada" >&2
+        return 1
+    fi
+
+    local to_remove="" to_review="" to_keep=""
+    local branch wt_path ahead kind detail
+    while IFS=$'\t' read -r branch wt_path; do
+        [ -n "$wt_path" ] || continue
+        if _wt_is_protected_branch "$branch" "$base_short"; then
             continue
         fi
-        if git worktree remove "$p"; then
+        ahead=$(git -C "$wt_path" rev-list --count "${base}..HEAD" 2>/dev/null)
+        if [ -z "$ahead" ]; then
+            to_keep="${to_keep}${branch}"$'\t'"${wt_path}"$'\t'"não comparável com ${base}"$'\n'
+            continue
+        fi
+        if [ "$ahead" != "0" ]; then
+            to_keep="${to_keep}${branch}"$'\t'"${wt_path}"$'\t'"${ahead} commit(s) além de ${base}"$'\n'
+            continue
+        fi
+        # contido em base → avalia estado dos arquivos
+        kind=$(_wt_classify_worktree "$wt_path")
+        detail="${kind#*$'\t'}"
+        kind="${kind%%$'\t'*}"
+        case "$kind" in
+            clean)
+                to_remove="${to_remove}${branch}"$'\t'"${wt_path}"$'\t'"contido em ${base}"$'\n' ;;
+            junk)
+                to_remove="${to_remove}${branch}"$'\t'"${wt_path}"$'\t'"contido em ${base} (+ lixo de setup)"$'\n' ;;
+            tracked)
+                to_keep="${to_keep}${branch}"$'\t'"${wt_path}"$'\t'"mudanças não-commitadas (versionadas)"$'\n' ;;
+            work)
+                to_review="${to_review}${branch}"$'\t'"${wt_path}"$'\t'"${detail}"$'\n' ;;
+        esac
+    done <<EOF
+$entries
+EOF
+
+    if [ -z "$to_remove" ] && [ -z "$to_review" ]; then
+        echo "wt: nenhuma worktree contida em ${base} para limpar"
+        if [ -n "$to_keep" ]; then
+            echo "" >&2
+            echo "MANTER (preservadas):" >&2
+            printf '%s' "$to_keep" | while IFS=$'\t' read -r b p r; do
+                [ -n "$b" ] || continue
+                printf '  %s — %s\n' "$b" "$r" >&2
+            done
+        fi
+        return 0
+    fi
+
+    # Plano classificado
+    if [ -n "$to_remove" ]; then
+        echo "REMOVER (contidas em ${base}, sem trabalho):" >&2
+        printf '%s' "$to_remove" | while IFS=$'\t' read -r b p r; do
+            [ -n "$b" ] || continue
+            printf '  %s → %s\n      %s\n' "$b" "$p" "$r" >&2
+        done
+    fi
+    if [ -n "$to_review" ]; then
+        echo "" >&2
+        echo "REVISAR (contidas, mas com untracked que parece trabalho):" >&2
+        printf '%s' "$to_review" | while IFS=$'\t' read -r b p f; do
+            [ -n "$b" ] || continue
+            printf '  %s → %s\n      untracked: %s\n' "$b" "$p" "$f" >&2
+        done
+    fi
+    if [ -n "$to_keep" ]; then
+        echo "" >&2
+        echo "MANTER (preservadas):" >&2
+        printf '%s' "$to_keep" | while IFS=$'\t' read -r b p r; do
+            [ -n "$b" ] || continue
+            printf '  %s — %s\n' "$b" "$r" >&2
+        done
+    fi
+
+    echo "" >&2
+    if [ -n "$to_review" ]; then
+        printf "Remover TODAS de REMOVER e REVISAR (descarta os untracked de trabalho listados)? [y/N] " >&2
+    else
+        printf "Remover todas de REMOVER? [y/N] " >&2
+    fi
+    local ans
+    read -r ans </dev/tty || return 1
+    case "$ans" in
+        [yY]|[yY][eE][sS]) ;;
+        *) echo "cancelado" >&2; return 0 ;;
+    esac
+
+    local all b p rest
+    all="${to_remove}${to_review}"
+    printf '%s' "$all" | while IFS=$'\t' read -r b p rest; do
+        [ -n "$p" ] || continue
+        if _wt_force_remove "$p"; then
             echo "removido: $b" >&2
+        else
+            echo "falhou: $b ($p)" >&2
         fi
     done
 }
@@ -591,11 +819,14 @@ wt() {
             shift
             case "$1" in
                 "")
-                    echo "Uso: wt rm [--force] <target>  |  wt rm --merged" >&2
+                    echo "Uso: wt rm [--force] <target>  |  wt rm --merged  |  wt rm --empty" >&2
                     return 1
                     ;;
                 --merged)
                     _wt_rm_merged
+                    ;;
+                --empty)
+                    _wt_rm_empty
                     ;;
                 *)
                     _wt_rm_target "$@"
@@ -661,7 +892,7 @@ if [ -n "${ZSH_VERSION:-}" ]; then
                     if (( CURRENT == 3 )); then
                         _alternative \
                             'worktrees:worktree:(($wt_names))' \
-                            'flags:flag:(--force --merged)'
+                            'flags:flag:(--force --merged --empty)'
                     elif (( CURRENT == 4 )) && [ "${words[3]}" = "--force" ]; then
                         (( ${#wt_names[@]} )) && _describe -t worktrees 'worktree' wt_names
                     fi

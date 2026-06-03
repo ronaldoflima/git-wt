@@ -42,6 +42,7 @@ wt run <target> <cmd...>        # run command inside worktree without cd
 wt rm <target>                  # git worktree remove (blocked if unsafe — see Safe removal)
 wt rm --force <target>          # bypass the guardrail (also passes --force to git)
 wt rm --merged                  # remove worktrees with merged PRs (requires gh)
+wt rm --empty                   # remove worktrees contained in the base branch (local-only)
 wt prune                        # git worktree prune
 
 wt help                         # full help
@@ -66,12 +67,38 @@ It prints the reasons and the exact command to override. `--force` (or `-f`)
 skips every check and passes `--force` through to `git worktree remove`, so it
 also discards dirty/untracked files — use it only when you mean to.
 
-`wt rm --merged` runs the same check per worktree: unsafe ones are reported as
-`pulado: <branch>` and skipped, without aborting the rest of the batch.
+`wt rm --merged` removes each worktree with `--force`, but first classifies its
+files: worktrees with uncommitted changes to **tracked** files, or untracked
+files that look like real work, are reported as `pulado: <branch>` and skipped.
+Untracked **setup junk** (see below) no longer blocks removal.
 
 > Note: plain `git worktree remove` already refuses dirty/untracked worktrees
 > without `--force`. The guardrail adds the unpushed-commits / no-upstream checks
 > and reports every reason at once.
+
+## Batch cleanup of contained branches
+
+`wt rm --empty` cleans up worktrees whose branch has **zero commits beyond the
+base branch** (`git rev-list --count <base>..HEAD == 0`) — i.e. the tip is
+already contained in the base, so nothing is lost by removing it. This catches
+ephemeral/agent branches and local branches that never had a PR, which
+`--merged` cannot see. It's **100% local** and does not require `gh`.
+
+The base branch is auto-detected (`origin/HEAD`, then `origin/main`, then
+`origin/master`). Long-lived branches (`main`, `master`, `develop`, `staging`,
+`support/main`, and the base) are never touched.
+
+It prints a classified plan and asks for a single confirmation before deleting:
+
+- **REMOVER** — contained and either clean or carrying only *setup junk*
+  (`docker-compose.worktree.yml`, `storage/`, `node_modules/`, `vendor/`, plus
+  your `copy_globs` like `.env*`). Removed with `git worktree remove --force`,
+  falling back to `rm -rf` + `git worktree prune` on *Directory not empty*.
+- **REVISAR** — contained, but with untracked files that look like real work
+  (e.g. `ai-docs/`, investigation `*.md`). The files are listed so you can
+  decide; answering `y` removes these too.
+- **MANTER** — preserved: branches with commits beyond the base, or with
+  uncommitted changes to tracked files.
 
 ## Configure
 
