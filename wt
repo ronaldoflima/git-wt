@@ -302,6 +302,10 @@ _wt_add() {
         if [ "$no_copy" -eq 0 ]; then
             _wt_copy_files "$source_path" "$wt_path"
         fi
+        # cd automático para a worktree recém-criada (a função é sourced,
+        # então o cd age no shell atual).
+        cd "$wt_path" || return 1
+        printf 'wt: agora em %s\n' "$wt_path" >&2
     else
         # Args explícitos: passa direto. Sem file copy (caller controla).
         git worktree add "$@"
